@@ -1,0 +1,27 @@
+rules_version = '2';
+service firebase.storage {
+  match /b/{bucket}/o {
+
+    function isActiveTeamMember() {
+      return request.auth != null
+        && firestore.exists(/databases/(default)/documents/usuarios/$(request.auth.uid))
+        && firestore.get(/databases/(default)/documents/usuarios/$(request.auth.uid)).data.estado == 'activo';
+    }
+
+    match /comprobantes/{inscripcionId}/{fileName} {
+      // Subida controlada para el formulario público o respaldo del equipo
+      allow create: if request.resource != null
+        && request.resource.size < 5 * 1024 * 1024
+        && request.resource.contentType.matches('image/(jpeg|png|webp)')
+        && fileName.matches('^[a-zA-Z0-9._-]{1,100}$');
+
+      // Lectura y eliminación estrictamente privadas para equipo activo
+      allow read, delete: if isActiveTeamMember();
+    }
+
+    // Denegar cualquier otra ruta por defecto
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+  }
+}

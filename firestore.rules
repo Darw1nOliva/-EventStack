@@ -1,0 +1,165 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // =========================================================
+    // FUNCIONES AUXILIARES DE AUTENTICACIÓN Y RBAC
+    // =========================================================
+
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function getUserDoc() {
+      return get(/databases/$(database)/documents/usuarios/$(request.auth.uid)).data;
+    }
+
+    function isActiveUser() {
+      return isAuthenticated()
+        && exists(/databases/$(database)/documents/usuarios/$(request.auth.uid))
+        && getUserDoc().estado == 'activo';
+    }
+
+    function isSuperAdmin() {
+      return isActiveUser() && getUserDoc().rol == 'super_admin';
+    }
+
+    function isFacturacion() {
+      return isActiveUser() && getUserDoc().rol == 'facturacion';
+    }
+
+    function isStaff() {
+      return isActiveUser() && getUserDoc().rol == 'staff';
+    }
+
+    function isValidCurrency(code) {
+      return code in ['HNL', 'USD', 'NIO', 'GTQ', 'CRC', 'MXN'];
+    }
+
+    // Validación estricta del registro público (evita inyección de estado o pagos falsos)
+    function isValidPublicRegistration() {
+      let data = request.resource.data;
+      return data.keys().hasOnly([
+          'nombre', 'apellido', 'correo', 'codigoPais', 'telefono',
+          'edad', 'iglesiaNombre', 'iglesiaCiudad', 'paisOrigen',
+          'esPastor', 'requiereHospedaje', 'aceptoTerminos',
+          'referenciaPago', 'comprobantePath',
+          'estadoPago', 'montoPagado', 'moneda', 'precioAplicadoId',
+          'conceptoPrecio', 'verificadoPor', 'fechaVerificacionPago',
+          'estadoNotificacion', 'asistio', 'fechaHoraCheckin',
+          'registradoPor', 'fechaRegistro'
+        ])
+        && data.nombre is string && data.nombre.size() >= 2 && data.nombre.size() <= 80
+        && data.apellido is string && data.apellido.size() >= 2 && data.apellido.size() <= 80
+        && data.correo is string && data.correo.matches('^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$') && data.correo.size() <= 120
+        && data.codigoPais is string && data.codigoPais.matches('^\\+[0-9]{1,4}$')
+        && data.telefono is string && data.telefono.matches('^[0-9]{6,15}$')
+        && data.edad is number && data.edad >= 1 && data.edad <= 120
+        && data.iglesiaNombre is string && data.iglesiaNombre.size() >= 2 && data.iglesiaNombre.size() <= 120
+        && data.iglesiaCiudad is string && data.iglesiaCiudad.size() >= 2 && data.iglesiaCiudad.size() <= 80
+        && data.paisOrigen is string && data.paisOrigen.size() >= 2 && data.paisOrigen.size() <= 80
+        && data.esPastor is bool
+        && data.requiereHospedaje is bool
+        && data.aceptoTerminos == true
+        // Comprobante y referencia opcionales (solo ruta en Storage, nunca base64 masivo)
+        && data.referenciaPago is string && data.referenciaPago.size() <= 80
+        && data.comprobantePath is string && data.comprobantePath.size() <= 250
+        // Valores iniciales forzados por servidor
+        && data.estadoPago == 'pendiente'
+        && data.montoPagado == 0
+        && data.moneda == ''
+        && data.precioAplicadoId == ''
+        && data.conceptoPrecio == ''
+        && data.verificadoPor == ''
+        && data.fechaVerificacionPago == null
+        && data.estadoNotificacion == 'pendiente'
+        && data.asistio == false
+        && data.fechaHoraCheckin == null
+        && data.registradoPor == ''
+        && data.fechaRegistro == request.time;
+    }
+
+    // Validación de actualización por el equipo de Facturación
+    function isValidBillingUpdate() {
+      let data = request.resource.data;
+      let allowedKeys = [
+        'estadoPago', 'montoPagado', 'moneda', 'precioAplicadoId',
+        'conceptoPrecio', 'referenciaPago', 'comprobantePath',
+        'verificadoPor', 'fechaVerificacionPago'
+      ];
+      return data.diff(resource.data).affectedKeys().hasOnly(allowedKeys)
+        && data.estadoPago in ['pendiente', 'pagado', 'exonerado']
+        && data.montoPagado is number && data.montoPagado >= 0
+        && (data.estadoPago != 'pagado' || isValidCurrency(data.moneda))
+        && (data.estadoPago == 'pagado' || data.montoPagado == 0)
+        && data.referenciaPago is string && data.referenciaPago.size() <= 80
+        && data.comprobantePath is string && data.comprobantePath.size() <= 250
+        && data.verificadoPor is string && data.verificadoPor.size() <= 100;
+    }
+
+    // Validación atómica de Check-in en puerta (anti-TOCTOU)
+    function isValidGateCheckin() {
+      let data = request.resource.data;
+      return resource.data.asistio == false
+        && data.asistio == true
+        && data.diff(resource.data).affectedKeys().hasOnly(['asistio', 'fechaHoraCheckin', 'registradoPor'])
+        && data.fechaHoraCheckin == request.time
+        && data.registradoPor is string && data.registradoPor.size() >= 2 && data.registradoPor.size() <= 100;
+    }
+
+    // =========================================================
+    // COLECCIÓN: inscripciones
+    // =========================================================
+    match /inscripciones/{inscripcionId} {
+      allow create: if isValidPublicRegistration();
+      allow read: if isActiveUser();
+
+      // Permisos de actualización estrictamente segregados por rol
+      allow update: if isSuperAdmin()
+        || (isFacturacion() && isValidBillingUpdate())
+        || (isStaff() && isValidGateCheckin());
+
+      allow delete: if isSuperAdmin();
+    }
+
+    // =========================================================
+    // COLECCIÓN: indice_duplicados (Anti-duplicados sin fuga PII)
+    // =========================================================
+    match /indice_duplicados/{hashKey} {
+      // Nadie del público puede leer ni enumerar correos/teléfonos
+      allow read: if isSuperAdmin();
+      // Solo permite crear si la clave aún no existe (bloqueo atómico de duplicados)
+      allow create: if !exists(/databases/$(database)/documents/indice_duplicados/$(hashKey))
+        && request.resource.data.keys().hasOnly(['tipo', 'fechaRegistro'])
+        && request.resource.data.tipo in ['correo', 'telefono']
+        && request.resource.data.fechaRegistro == request.time;
+      allow update: if false;
+      allow delete: if isSuperAdmin();
+    }
+
+    // =========================================================
+    // COLECCIÓN: precios (Catálogo interno multi-moneda)
+    // =========================================================
+    match /precios/{precioId} {
+      // Exclusivo para Super Admin y Facturación (nunca público)
+      allow read: if isSuperAdmin() || isFacturacion();
+      allow create, update: if (isSuperAdmin() || isFacturacion())
+        && request.resource.data.nombre is string && request.resource.data.nombre.size() >= 2 && request.resource.data.nombre.size() <= 100
+        && isValidCurrency(request.resource.data.moneda)
+        && request.resource.data.monto is number && request.resource.data.monto >= 0
+        && request.resource.data.activo is bool;
+      allow delete: if isSuperAdmin() || isFacturacion();
+    }
+
+    // =========================================================
+    // COLECCIÓN: usuarios (Control de Equipo y Roles)
+    // =========================================================
+    match /usuarios/{userId} {
+      allow read: if (isAuthenticated() && request.auth.uid == userId) || isSuperAdmin();
+      allow create, update: if isSuperAdmin()
+        && request.resource.data.rol in ['super_admin', 'facturacion', 'staff']
+        && request.resource.data.estado in ['activo', 'archivado'];
+      allow delete: if isSuperAdmin();
+    }
+  }
+}
