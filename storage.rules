@@ -8,18 +8,31 @@ service firebase.storage {
         && firestore.get(/databases/(default)/documents/usuarios/$(request.auth.uid)).data.estado == 'activo';
     }
 
-    match /comprobantes/{inscripcionId}/{fileName} {
-      // Subida controlada para el formulario público o respaldo del equipo
-      allow create: if request.resource != null
-        && request.resource.size < 5 * 1024 * 1024
-        && request.resource.contentType.matches('image/(jpeg|png|webp)')
-        && fileName.matches('^[a-zA-Z0-9._-]{1,100}$');
+    function isSuperAdmin() {
+      return isActiveTeamMember()
+        && firestore.get(/databases/(default)/documents/usuarios/$(request.auth.uid)).data.rol == 'super_admin';
+    }
 
-      // Lectura y eliminación estrictamente privadas para equipo activo
+    match /comprobantes/{inscripcionId}/{fileName} {
+      allow create: if request.resource != null
+        && request.resource.size < 3 * 1024 * 1024
+        && request.resource.contentType.matches('image/(jpeg|png|webp)')
+        && fileName.matches('^[a-zA-Z0-9._-]{1,100}$')
+        && firestore.exists(/databases/(default)/documents/inscripciones/$(inscripcionId))
+        && firestore.get(/databases/(default)/documents/inscripciones/$(inscripcionId)).data.comprobantePath == '';
+
       allow read, delete: if isActiveTeamMember();
     }
 
-    // Denegar cualquier otra ruta por defecto
+    match /eventos/{eventoId}/{fileName} {
+      allow read: if true;
+      allow write: if isSuperAdmin()
+        && request.resource != null
+        && request.resource.size < 5 * 1024 * 1024
+        && request.resource.contentType.matches('image/(jpeg|png|webp)')
+        && fileName.matches('^[a-zA-Z0-9._-]{1,100}$');
+    }
+
     match /{allPaths=**} {
       allow read, write: if false;
     }

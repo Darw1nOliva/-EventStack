@@ -186,3 +186,16 @@ storage-debug.log
 *.njsproj
 *.sln
 *.sw?
+.firebaserc
+# Variables de entorno y credenciales locales
+.env
+.env.local
+.env.*.local
+.firebaserc
+*-firebase-adminsdk-*.json
+firebase-debug.log
+firestore-debug.log
+
+# Compilación y dependencias
+node_modules
+dist

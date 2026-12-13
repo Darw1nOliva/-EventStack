@@ -36,12 +36,50 @@ service cloud.firestore {
       return code in ['HNL', 'USD', 'NIO', 'GTQ', 'CRC', 'MXN'];
     }
 
-    // Validación estricta del registro público (evita inyección de estado o pagos falsos)
+    // Evita prefijos de inyección de fórmulas en exportaciones CSV (=, +, -, @, tab, CR)
+    function isSafeCsvText(val) {
+      return val is string && (val == '' || val.matches('^[^=+\\-@\\t\\r].*'));
+    }
+
+    // Validación estricta de tipos y valores para documentos de eventos
+    function isValidEventFields() {
+      let data = request.resource.data;
+      return data.organizacionAnfitriona is string
+        && data.organizacionAnfitriona.size() >= 2
+        && data.organizacionAnfitriona.size() <= 120
+        && isSafeCsvText(data.organizacionAnfitriona)
+        && data.nombreEvento is string
+        && data.nombreEvento.size() >= 2
+        && data.nombreEvento.size() <= 150
+        && isSafeCsvText(data.nombreEvento)
+        && data.fechaInicio is string
+        && data.fechaInicio.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')
+        && data.fechaFin is string
+        && data.fechaFin.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')
+        && data.fechaFin >= data.fechaInicio
+        && data.descripcion is string
+        && data.descripcion.size() >= 2
+        && data.descripcion.size() <= 2000
+        && (
+          !('imagenFondo' in data) ||
+          data.imagenFondo == '' ||
+          data.imagenFondo.matches('^https://firebasestorage\\.googleapis\\.com/[a-zA-Z0-9_./%?=&-]+$')
+        )
+        && (
+          !('posicionFocal' in data) ||
+          data.posicionFocal in ['center center', 'center top', 'center bottom']
+        )
+        && data.estado in ['borrador', 'activo', 'cerrado', 'archivado'];
+    }
+
+    // Validación estricta del registro público vinculado a un evento activo
     function isValidPublicRegistration() {
       let data = request.resource.data;
+
       return data.keys().hasOnly([
+          'eventoId', 'eventoNombre', 'eventoFechaInicio', 'eventoFechaFin',
           'nombre', 'apellido', 'correo', 'codigoPais', 'telefono',
-          'edad', 'iglesiaNombre', 'iglesiaCiudad', 'paisOrigen',
+          'edad', 'genero', 'iglesiaNombre', 'iglesiaCiudad', 'paisOrigen',
           'esPastor', 'requiereHospedaje', 'aceptoTerminos',
           'referenciaPago', 'comprobantePath',
           'estadoPago', 'montoPagado', 'moneda', 'precioAplicadoId',
@@ -49,22 +87,27 @@ service cloud.firestore {
           'estadoNotificacion', 'asistio', 'fechaHoraCheckin',
           'registradoPor', 'fechaRegistro'
         ])
-        && data.nombre is string && data.nombre.size() >= 2 && data.nombre.size() <= 80
-        && data.apellido is string && data.apellido.size() >= 2 && data.apellido.size() <= 80
+        && data.eventoId is string && data.eventoId.size() >= 1 && data.eventoId.size() <= 100
+        && exists(/databases/$(database)/documents/eventos/$(data.eventoId))
+        && get(/databases/$(database)/documents/eventos/$(data.eventoId)).data.estado == 'activo'
+        && data.eventoNombre == get(/databases/$(database)/documents/eventos/$(data.eventoId)).data.nombreEvento
+        && data.eventoFechaInicio == get(/databases/$(database)/documents/eventos/$(data.eventoId)).data.fechaInicio
+        && data.eventoFechaFin == get(/databases/$(database)/documents/eventos/$(data.eventoId)).data.fechaFin
+        && data.nombre is string && data.nombre.size() >= 2 && data.nombre.size() <= 80 && isSafeCsvText(data.nombre)
+        && data.apellido is string && data.apellido.size() >= 2 && data.apellido.size() <= 80 && isSafeCsvText(data.apellido)
         && data.correo is string && data.correo.matches('^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$') && data.correo.size() <= 120
         && data.codigoPais is string && data.codigoPais.matches('^\\+[0-9]{1,4}$')
         && data.telefono is string && data.telefono.matches('^[0-9]{6,15}$')
         && data.edad is number && data.edad >= 1 && data.edad <= 120
-        && data.iglesiaNombre is string && data.iglesiaNombre.size() >= 2 && data.iglesiaNombre.size() <= 120
-        && data.iglesiaCiudad is string && data.iglesiaCiudad.size() >= 2 && data.iglesiaCiudad.size() <= 80
-        && data.paisOrigen is string && data.paisOrigen.size() >= 2 && data.paisOrigen.size() <= 80
+        && data.genero in ['femenino', 'masculino']
+        && data.iglesiaNombre is string && data.iglesiaNombre.size() >= 2 && data.iglesiaNombre.size() <= 120 && isSafeCsvText(data.iglesiaNombre)
+        && data.iglesiaCiudad is string && data.iglesiaCiudad.size() >= 2 && data.iglesiaCiudad.size() <= 80 && isSafeCsvText(data.iglesiaCiudad)
+        && data.paisOrigen is string && data.paisOrigen.size() >= 2 && data.paisOrigen.size() <= 80 && isSafeCsvText(data.paisOrigen)
         && data.esPastor is bool
         && data.requiereHospedaje is bool
         && data.aceptoTerminos == true
-        // Comprobante y referencia opcionales (solo ruta en Storage, nunca base64 masivo)
-        && data.referenciaPago is string && data.referenciaPago.size() <= 80
+        && data.referenciaPago is string && data.referenciaPago.size() <= 80 && isSafeCsvText(data.referenciaPago)
         && data.comprobantePath is string && data.comprobantePath.size() <= 250
-        // Valores iniciales forzados por servidor
         && data.estadoPago == 'pendiente'
         && data.montoPagado == 0
         && data.moneda == ''
@@ -92,7 +135,7 @@ service cloud.firestore {
         && data.montoPagado is number && data.montoPagado >= 0
         && (data.estadoPago != 'pagado' || isValidCurrency(data.moneda))
         && (data.estadoPago == 'pagado' || data.montoPagado == 0)
-        && data.referenciaPago is string && data.referenciaPago.size() <= 80
+        && data.referenciaPago is string && data.referenciaPago.size() <= 80 && isSafeCsvText(data.referenciaPago)
         && data.comprobantePath is string && data.comprobantePath.size() <= 250
         && data.verificadoPor is string && data.verificadoPor.size() <= 100;
     }
@@ -108,30 +151,57 @@ service cloud.firestore {
     }
 
     // =========================================================
+    // COLECCIÓN: eventos (Entidad Padre de Convocatorias)
+    // =========================================================
+    match /eventos/{eventoId} {
+      allow read: if true;
+
+      allow create: if isSuperAdmin()
+        && isValidEventFields()
+        && request.resource.data.keys().hasOnly([
+          'organizacionAnfitriona', 'nombreEvento', 'fechaInicio', 'fechaFin',
+          'descripcion', 'imagenFondo', 'posicionFocal', 'estado',
+          'createdAt', 'updatedAt'
+        ]);
+
+      // Permite editar y archivar incluso eventos creados en fases anteriores
+      allow update: if isSuperAdmin()
+        && isValidEventFields()
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'organizacionAnfitriona', 'nombreEvento', 'fechaInicio', 'fechaFin',
+          'descripcion', 'imagenFondo', 'posicionFocal', 'estado',
+          'updatedAt'
+        ]);
+
+      allow delete: if false;
+    }
+
+    // =========================================================
     // COLECCIÓN: inscripciones
     // =========================================================
     match /inscripciones/{inscripcionId} {
       allow create: if isValidPublicRegistration();
       allow read: if isActiveUser();
 
-      // Permisos de actualización estrictamente segregados por rol
       allow update: if isSuperAdmin()
         || (isFacturacion() && isValidBillingUpdate())
         || (isStaff() && isValidGateCheckin());
 
-      allow delete: if isSuperAdmin();
+      allow delete: if false;
     }
 
     // =========================================================
     // COLECCIÓN: indice_duplicados (Anti-duplicados sin fuga PII)
     // =========================================================
     match /indice_duplicados/{hashKey} {
-      // Nadie del público puede leer ni enumerar correos/teléfonos
       allow read: if isSuperAdmin();
-      // Solo permite crear si la clave aún no existe (bloqueo atómico de duplicados)
       allow create: if !exists(/databases/$(database)/documents/indice_duplicados/$(hashKey))
-        && request.resource.data.keys().hasOnly(['tipo', 'fechaRegistro'])
+        && hashKey.matches('^[a-f0-9]{64}$')
+        && request.resource.data.keys().hasOnly(['tipo', 'eventoId', 'fechaRegistro'])
         && request.resource.data.tipo in ['correo', 'telefono']
+        && request.resource.data.eventoId is string
+        && exists(/databases/$(database)/documents/eventos/$(request.resource.data.eventoId))
+        && get(/databases/$(database)/documents/eventos/$(request.resource.data.eventoId)).data.estado == 'activo'
         && request.resource.data.fechaRegistro == request.time;
       allow update: if false;
       allow delete: if isSuperAdmin();
@@ -141,7 +211,6 @@ service cloud.firestore {
     // COLECCIÓN: precios (Catálogo interno multi-moneda)
     // =========================================================
     match /precios/{precioId} {
-      // Exclusivo para Super Admin y Facturación (nunca público)
       allow read: if isSuperAdmin() || isFacturacion();
       allow create, update: if (isSuperAdmin() || isFacturacion())
         && request.resource.data.nombre is string && request.resource.data.nombre.size() >= 2 && request.resource.data.nombre.size() <= 100
@@ -159,7 +228,18 @@ service cloud.firestore {
       allow create, update: if isSuperAdmin()
         && request.resource.data.rol in ['super_admin', 'facturacion', 'staff']
         && request.resource.data.estado in ['activo', 'archivado'];
-      allow delete: if isSuperAdmin();
+      allow delete: if false;
+    }
+
+    // =========================================================
+    // COLECCIÓN: audit_logs (Bitácora inmutable de seguridad)
+    // =========================================================
+    match /audit_logs/{logId} {
+      allow read: if isSuperAdmin();
+      allow create: if isActiveUser()
+        && request.resource.data.actorUid == request.auth.uid
+        && request.resource.data.timestamp == request.time;
+      allow update, delete: if false;
     }
   }
 }

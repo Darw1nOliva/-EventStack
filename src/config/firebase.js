@@ -7,7 +7,6 @@ import {
 } from 'firebase/auth';
 import { getFirestore } from 'firebase/firestore';
 import { getStorage } from 'firebase/storage';
-import { initializeAppCheck, ReCaptchaV3Provider } from 'firebase/app-check';
 
 const firebaseConfig = {
   apiKey: import.meta.env.VITE_FIREBASE_API_KEY,
@@ -18,30 +17,20 @@ const firebaseConfig = {
   appId: import.meta.env.VITE_FIREBASE_APP_ID,
 };
 
+// Bandera centralizada de almacenamiento (false mientras no haya facturación activa)
+export const isStorageEnabled = import.meta.env.VITE_STORAGE_ENABLED === 'true';
+
 // 1. Instancia Principal
 const primaryApp = getApps().length === 0 ? initializeApp(firebaseConfig) : getApp();
 export const auth = getAuth(primaryApp);
 export const db = getFirestore(primaryApp);
-export const storage = getStorage(primaryApp);
+export const storage = isStorageEnabled ? getStorage(primaryApp) : null;
 
 setPersistence(auth, browserLocalPersistence).catch((err) => {
   console.error('Error configurando persistencia principal:', err);
 });
 
-// 2. Firebase App Check (Protección anti-abuso a nivel de API Firestore/Storage)
-const recaptchaSiteKey = import.meta.env.VITE_RECAPTCHA_V3_SITE_KEY;
-if (typeof window !== 'undefined' && recaptchaSiteKey) {
-  try {
-    initializeAppCheck(primaryApp, {
-      provider: new ReCaptchaV3Provider(recaptchaSiteKey),
-      isTokenAutoRefreshEnabled: true,
-    });
-  } catch (err) {
-    console.warn('App Check no pudo inicializarse:', err);
-  }
-}
-
-// 3. Instancia Secundaria (Exclusiva para alta de equipo sin cerrar sesión del Super Admin)
+// 2. Instancia Secundaria (Exclusiva para alta de equipo sin cerrar sesión del Super Admin)
 const secondaryAppName = 'SecondaryWorkerApp';
 const existingSecondaryApp = getApps().find((app) => app.name === secondaryAppName);
 const secondaryApp = existingSecondaryApp || initializeApp(firebaseConfig, secondaryAppName);
@@ -51,3 +40,5 @@ export const secondaryAuth = getAuth(secondaryApp);
 setPersistence(secondaryAuth, inMemoryPersistence).catch((err) => {
   console.error('Error configurando persistencia secundaria:', err);
 });
+
+export default primaryApp;
